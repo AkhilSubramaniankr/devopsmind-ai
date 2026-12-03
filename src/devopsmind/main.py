@@ -1,6 +1,8 @@
 import uuid
+
 from src.devopsmind.config import settings
 from src.devopsmind.orchestration.graph import build_devops_graph
+
 
 def run_master_pipeline():
     print(f"=== {settings.PROJECT_NAME} — LangGraph Master Orchestration Pipeline ===")
@@ -24,7 +26,7 @@ def run_master_pipeline():
     
     final_state = app.invoke(initial_state)
 
-    print(f"\n=== Master Orchestration Complete! ===")
+    print("\n=== Master Orchestration Complete! ===")
     print(f"Run ID: {final_state['run_id']}")
     print(f"Total Findings Collected & Stored: {len(final_state['findings'])}")
     print(f"Architecture Nodes: {final_state['graph_metadata'].get('node_count', 0)}")

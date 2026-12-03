@@ -51,6 +51,7 @@ logs/
 
 # Generated data and temporary files
 data/sandbox_tests/
+data/imported_projects/
 data/tmp/
 data/temp/
 *.bak
@@ -73,9 +74,6 @@ desktop.ini
 
 # Local tooling
 .streamlit/secrets.toml
-
-# Local security testing fixtures
-src/devopsmind/test_sample.py
 
 # Keep project documentation, source code,
 # requirements and legitimate tests.

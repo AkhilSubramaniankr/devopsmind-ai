@@ -1,0 +1,246 @@
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import tempfile
+import uuid
+from typing import Any
+
+from src.devopsmind.schemas.findings import Finding
+from src.devopsmind.utils.redaction import redact_sensitive_text
+
+_REPOSITORY_PATTERN = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$"
+)
+_RUN_FIELDS = (
+    "databaseId",
+    "workflowName",
+    "displayTitle",
+    "status",
+    "conclusion",
+    "event",
+    "createdAt",
+    "updatedAt",
+    "url",
+)
+_MAX_FAILED_LOGS = 3
+_MAX_LOG_BYTES = 100_000
+
+
+class CICDMonitoringAgent:
+    """Read GitHub Actions run metadata through the authenticated GitHub CLI."""
+
+    def __init__(self, run_id: str, gh_executable: str = "gh") -> None:
+        self.run_id = run_id
+        self.gh_executable = gh_executable
+
+    def analyze(self, repository: str | None) -> dict[str, Any]:
+        if not repository:
+            return {"status": "skipped", "repository": None, "runs": [], "error": None}
+        if not _REPOSITORY_PATTERN.fullmatch(repository):
+            raise ValueError("GitHub repository must use the owner/repository format")
+
+        result = subprocess.run(
+            [
+                self.gh_executable,
+                "run",
+                "list",
+                "--repo",
+                repository,
+                "--limit",
+                "20",
+                "--json",
+                ",".join(_RUN_FIELDS),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if result.returncode:
+            message = result.stderr.strip() or "GitHub CLI returned a non-zero status"
+            raise RuntimeError(f"Could not retrieve GitHub Actions runs: {message}")
+
+        try:
+            raw_runs = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("GitHub CLI returned malformed run data") from exc
+        if not isinstance(raw_runs, list):
+            raise TypeError("GitHub CLI returned an unexpected run data shape")
+
+        runs: list[dict[str, Any]] = []
+        findings: list[Finding] = []
+        failed_logs: list[dict[str, Any]] = []
+        collection_errors: list[str] = []
+        for raw in raw_runs:
+            if not isinstance(raw, dict):
+                collection_errors.append(
+                    "GitHub CLI returned a malformed workflow entry"
+                )
+                continue
+            run = {key: raw.get(key) for key in _RUN_FIELDS}
+            conclusion = str(run.get("conclusion") or "").casefold()
+            status = str(run.get("status") or "").casefold()
+            if conclusion in {"failure", "timed_out", "action_required"}:
+                run["log_status"] = "limit_reached" if len(failed_logs) >= _MAX_FAILED_LOGS else "pending"
+                try:
+                    run_id = str(run.get("databaseId") or "")
+                    if not re.fullmatch(r"\d+", run_id):
+                        raise ValueError(
+                            "GitHub Actions run did not include a valid numeric ID"
+                        )
+                    jobs_result = subprocess.run(
+                        [
+                            self.gh_executable,
+                            "run",
+                            "view",
+                            run_id,
+                            "--repo",
+                            repository,
+                            "--json",
+                            "jobs",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    if jobs_result.returncode:
+                        raise RuntimeError(
+                            jobs_result.stderr.strip()
+                            or "GitHub CLI could not retrieve workflow jobs"
+                        )
+                    jobs_payload = json.loads(jobs_result.stdout)
+                    if not isinstance(jobs_payload, dict) or not isinstance(
+                        jobs_payload.get("jobs"), list
+                    ):
+                        raise TypeError("GitHub CLI returned malformed workflow jobs")
+                    run["jobs"] = [
+                        {
+                            "name": job.get("name"),
+                            "status": job.get("status"),
+                            "conclusion": job.get("conclusion"),
+                            "url": job.get("url"),
+                            "steps": [
+                                {
+                                    "name": step.get("name"),
+                                    "status": step.get("status"),
+                                    "conclusion": step.get("conclusion"),
+                                }
+                                for step in job.get("steps", [])
+                                if isinstance(step, dict)
+                            ],
+                        }
+                        for job in jobs_payload["jobs"]
+                        if isinstance(job, dict)
+                    ]
+                    if len(failed_logs) < _MAX_FAILED_LOGS:
+                        with tempfile.TemporaryFile() as log_file:
+                            logs_result = subprocess.run(
+                                [
+                                    self.gh_executable,
+                                    "run",
+                                    "view",
+                                    run_id,
+                                    "--repo",
+                                    repository,
+                                    "--log-failed",
+                                ],
+                                stdout=log_file,
+                                stderr=subprocess.PIPE,
+                                timeout=60,
+                                check=False,
+                            )
+                            if logs_result.returncode:
+                                stderr = (
+                                    logs_result.stderr or b""
+                                ).decode("utf-8", errors="replace").strip()
+                                raise RuntimeError(
+                                    stderr or "GitHub CLI could not retrieve failed logs"
+                                )
+                            log_file.seek(0, 2)
+                            log_size = log_file.tell()
+                            log_file.seek(max(0, log_size - _MAX_LOG_BYTES))
+                            log_file.seek(0)
+                            total_newlines = 0
+                            while block := log_file.read(1_048_576):
+                                total_newlines += block.count(b"\n")
+                            log_file.seek(max(0, log_size - _MAX_LOG_BYTES))
+                            log_bytes = log_file.read(_MAX_LOG_BYTES)
+                            log_content = log_bytes.decode(
+                                "utf-8", errors="replace"
+                            )
+                            failed_logs.append({
+                                "run_id": run_id,
+                                "source": str(run.get("url") or repository),
+                                "content": redact_sensitive_text(log_content),
+                                "truncated": log_size > _MAX_LOG_BYTES,
+                                "line_offset": max(
+                                    0, total_newlines - log_bytes.count(b"\n")
+                                ),
+                            })
+                            run["log_status"] = "truncated" if log_size > _MAX_LOG_BYTES else "success"
+                except (
+                    OSError,
+                    subprocess.SubprocessError,
+                    json.JSONDecodeError,
+                    ValueError,
+                    RuntimeError,
+                    TypeError,
+                ) as exc:
+                    run["details_error"] = redact_sensitive_text(str(exc))
+                    if run["log_status"] == "pending":
+                        run["log_status"] = "error"
+                    collection_errors.append(redact_sensitive_text(str(exc)))
+            else:
+                run["jobs"] = []
+                run["log_status"] = "not_applicable"
+            runs.append(run)
+
+            if conclusion in {"failure", "timed_out", "action_required"}:
+                failed_job_names = [
+                    str(job.get("name"))
+                    for job in run["jobs"]
+                    if str(job.get("conclusion") or "").casefold() == "failure"
+                    and job.get("name")
+                ]
+                failed_stage_text = (
+                    f" Failed job(s): {', '.join(failed_job_names)}."
+                    if failed_job_names
+                    else ""
+                )
+                findings.append(
+                    Finding(
+                        id=str(uuid.uuid4()),
+                        run_id=self.run_id,
+                        agent_name="CICDMonitoringAgent",
+                        severity="HIGH",
+                        file_path=str(run.get("url") or repository),
+                        title=(
+                            f"[GITHUB_ACTIONS_{conclusion.upper()}] "
+                            f"{run.get('workflowName') or 'Workflow'}"
+                        ),
+                        description=(
+                            f"GitHub Actions run {run.get('databaseId')} for "
+                            f"{run.get('displayTitle') or 'untitled run'} concluded "
+                            f"'{conclusion}' (status: {status or 'unknown'}). "
+                            f"{failed_stage_text} "
+                            f"Run URL: {run.get('url') or 'not supplied'}."
+                        ),
+                        recommended_fix=(
+                            "Inspect the failed workflow job and its logs in GitHub Actions."
+                        ),
+                    )
+                )
+
+        return {
+            "status": (
+                "partial" if collection_errors else "success" if runs else "no_runs"
+            ),
+            "repository": repository,
+            "runs": runs,
+            "failed_logs": failed_logs,
+            "findings": findings,
+            "error": ("; ".join(collection_errors) if collection_errors else None),
+        }

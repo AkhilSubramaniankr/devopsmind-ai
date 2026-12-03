@@ -1,31 +1,40 @@
-import subprocess
 import json
-import uuid
+import logging
 import re
-from pathlib import Path 
-from typing import List, Dict, Any
+import subprocess
+import uuid
+from pathlib import Path
+from typing import Any
+
+import httpx
 from langchain_ollama import OllamaLLM
+from ollama import ResponseError
+
 from src.devopsmind.config import settings
 from src.devopsmind.schemas.findings import Finding
 
-def run_bandit_scanner(target_path: str) -> List[Dict[str, Any]]:
+logger = logging.getLogger(__name__)
+
+
+def run_bandit_scanner(target_path: str) -> list[dict[str, Any]]:
     """Runs Bandit security scanner in JSON mode over the target path."""
     try:
         result = subprocess.run(
             ["bandit", "-r", target_path, "-f", "json"],
             capture_output=True,
             text=True,
-            check=False
+            check=False,
         )
         if result.stdout.strip():
             data = json.loads(result.stdout)
             return data.get("results", [])
         return []
-    except Exception as e:
-        print(f"[SecurityAgent] Bandit scanner execution error: {e}")
-        return []
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        logger.exception("Bandit scanner execution error")
+        raise RuntimeError("Bandit scanner execution failed") from None
 
-def scan_for_basic_secrets(target_path: str) -> List[Dict[str, Any]]:
+
+def scan_for_basic_secrets(target_path: str) -> list[dict[str, Any]]:
     """Simple regex secret scanner fallback if Gitleaks is not installed."""
     secret_patterns = {
         "AWS API Key": r"AKIA[0-9A-Z]{16}",
@@ -37,41 +46,52 @@ def scan_for_basic_secrets(target_path: str) -> List[Dict[str, Any]]:
         return findings
 
     for py_file in path.glob("**/*.py"):
+        if py_file.is_symlink() or not py_file.resolve().is_relative_to(path.resolve()):
+            continue
         try:
             with open(py_file, "r", encoding="utf-8", errors="ignore") as f:
                 for line_no, line in enumerate(f, start=1):
                     for label, pattern in secret_patterns.items():
                         if re.search(pattern, line):
                             # Redact line snippet
-                            redacted_line = re.sub(r"=['\"].*?['\"]", "='[REDACTED]'", line.strip())
-                            findings.append({
-                                "filename": str(py_file),
-                                "line_number": line_no,
-                                "issue_text": f"Potential {label} detected",
-                                "code_snippet": redacted_line,
-                                "severity": "CRITICAL"
-                            })
-        except Exception:
-            continue
+                            redacted_line = re.sub(
+                                r"=['\"].*?['\"]", "='[REDACTED]'", line.strip()
+                            )
+                            findings.append(
+                                {
+                                    "filename": str(py_file),
+                                    "line_number": line_no,
+                                    "issue_text": f"Potential {label} detected",
+                                    "code_snippet": redacted_line,
+                                    "severity": "CRITICAL",
+                                }
+                            )
+        except OSError:
+            logger.exception("Could not read Python source file %s", py_file)
+            raise RuntimeError(
+                f"Could not read Python source file: {py_file}"
+            ) from None
     return findings
+
 
 class SecurityAgent:
     def __init__(self, run_id: str):
         self.run_id = run_id
         self.agent_name = "SecurityAgent"
         self.llm = OllamaLLM(
-            base_url=settings.OLLAMA_BASE_URL,
-            model=settings.OLLAMA_MODEL
+            base_url=settings.OLLAMA_BASE_URL, model=settings.OLLAMA_MODEL
         )
 
-    def analyze(self, target_path: str) -> List[Finding]:
+    def analyze(self, target_path: str) -> list[Finding]:
         print(f"[{self.agent_name}] Running Bandit SAST scan on {target_path}...")
         bandit_results = run_bandit_scanner(target_path)
         secret_results = scan_for_basic_secrets(target_path)
 
-        print(f"[{self.agent_name}] Detected {len(bandit_results)} SAST issues and {len(secret_results)} potential secrets.")
+        print(
+            f"[{self.agent_name}] Detected {len(bandit_results)} SAST issues and {len(secret_results)} potential secrets."
+        )
 
-        findings: List[Finding] = []
+        findings: list[Finding] = []
 
         # 1. Process Secret Detections
         for secret in secret_results:
@@ -84,7 +104,7 @@ class SecurityAgent:
                 line_number=secret["line_number"],
                 title=f"[SECRET_LEAK] {secret['issue_text']}",
                 description=f"Hardcoded credential risk: {secret['code_snippet']}. Remove credentials and store in environment variables.",
-                recommended_fix="Use environment variables or a secrets vault instead of hardcoding sensitive strings."
+                recommended_fix="Use environment variables or a secrets vault instead of hardcoding sensitive strings.",
             )
             findings.append(finding)
 
@@ -109,8 +129,11 @@ Explain the risk in 2 simple sentences and provide a secure coding recommendatio
 """
             try:
                 explanation = self.llm.invoke(prompt).strip()
-            except Exception as e:
-                explanation = f"Security risk: {issue_text}. (LLM explanation unavailable: {e})"
+            except (httpx.HTTPError, ResponseError) as exc:
+                explanation = (
+                    f"Security risk: {issue_text}. "
+                    f"(LLM explanation unavailable: {type(exc).__name__}: {exc})"
+                )
 
             finding = Finding(
                 id=str(uuid.uuid4()),
@@ -121,7 +144,7 @@ Explain the risk in 2 simple sentences and provide a secure coding recommendatio
                 line_number=line_no,
                 title=f"[{test_id}] {issue_text}",
                 description=explanation,
-                recommended_fix=f"Review security flaw at line {line_no} and apply sanitized input or secure patterns."
+                recommended_fix=f"Review security flaw at line {line_no} and apply sanitized input or secure patterns.",
             )
             findings.append(finding)
 
