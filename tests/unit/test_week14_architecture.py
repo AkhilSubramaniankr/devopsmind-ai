@@ -35,6 +35,24 @@ def test_architecture_graph_detects_circular_dependencies(tmp_path: Path) -> Non
     assert snapshot["metrics"]["cycles_count"] == 1
 
 
+def test_java_import_resolves_to_internal_package_type(tmp_path: Path) -> None:
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "HealthService.java").write_text(
+        "package com.example; import com.example.Provider; public class HealthService { Provider provider; }",
+        encoding="utf-8",
+    )
+    (source / "Provider.java").write_text(
+        "package com.example; public class Provider {}",
+        encoding="utf-8",
+    )
+
+    graph, modules, errors = build_architecture_graph(tmp_path)
+
+    assert any(module.get("language") == "Java" for module in modules)
+    assert ("com.example.HealthService", "com.example.Provider") in graph.edges
+
+
 def test_architecture_graph_handles_empty_directory(tmp_path: Path) -> None:
     graph, modules, errors = build_architecture_graph(tmp_path)
     snapshot = architecture_snapshot(graph, modules, errors)

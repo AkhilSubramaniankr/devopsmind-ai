@@ -1,5 +1,6 @@
 import re
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -71,7 +72,13 @@ class LogAnalysisAgent:
         return errors[:5]  # Limit to top 5 errors
 
     def analyze_content(
-        self, content: str, source: str, line_offset: int = 0
+        self,
+        content: str,
+        source: str,
+        line_offset: int = 0,
+        *,
+        source_scope: str = "external_ci",
+        language_context: Mapping[str, Any] | None = None,
     ) -> list[Finding]:
         raw_errors = self.parse_log_content(content, line_offset)
         print(
@@ -79,6 +86,19 @@ class LogAnalysisAgent:
         )
 
         findings: list[Finding] = []
+        technology_context = {
+            "languages": [
+                item.get("language")
+                for item in (language_context or {}).get("detected_languages", [])
+            ],
+            "frameworks": [
+                item.get("name")
+                for item in (language_context or {}).get("detected_frameworks", [])
+            ],
+            "build_systems": list(
+                (language_context or {}).get("detected_build_systems", {})
+            ),
+        }
 
         for err in raw_errors:
             snippet = err["snippet"]
@@ -87,6 +107,8 @@ class LogAnalysisAgent:
             prompt = f"""You are a DevOps Incident Response and Log Troubleshooting Expert.
 Analyze this error trace extracted from build/test logs:
 {snippet}
+
+Repository technology context (use only when relevant): {technology_context}
 
 Provide a 2-sentence root cause explanation and a recommended operational fix.
 """
@@ -108,14 +130,35 @@ Provide a 2-sentence root cause explanation and a recommended operational fix.
                 title=f"[LOG_ERROR] {err['type']} detected",
                 description=explanation,
                 recommended_fix="Review build configuration or correct failing test/runtime parameters.",
+                category=(
+                    "external_application_log"
+                    if source_scope == "external_application"
+                    else "repository_log"
+                    if source_scope == "repository"
+                    else "external_ci_log"
+                ),
+                evidence={
+                    "log_excerpt": snippet,
+                    "source_scope": source_scope,
+                    "repository_technology_context": technology_context,
+                },
+                source_scope=source_scope,
             )
             findings.append(finding)
 
         return findings
 
-    def analyze(self, log_file_path: str) -> list[Finding]:
+    def analyze(
+        self,
+        log_file_path: str,
+        *,
+        source_scope: str = "repository",
+        language_context: Mapping[str, Any] | None = None,
+    ) -> list[Finding]:
         print(f"[{self.agent_name}] Analyzing log file: {log_file_path}...")
         return self.analyze_content(
             Path(log_file_path).read_text(encoding="utf-8", errors="ignore"),
             log_file_path,
+            source_scope=source_scope,
+            language_context=language_context,
         )

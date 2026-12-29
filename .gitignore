@@ -50,6 +50,13 @@ logs/
 *.log
 
 # Generated data and temporary files
+
+# Runtime data and imported repositories
+data/
+
+# Generated audit reports
+audit_reports/
+
 data/sandbox_tests/
 data/imported_projects/
 data/tmp/
@@ -59,6 +66,9 @@ data/temp/
 *.tmp
 *.temp
 *.zip
+
+# Streamlit local configuration
+.streamlit/secrets.toml
 
 # Jupyter checkpoints
 .ipynb_checkpoints/

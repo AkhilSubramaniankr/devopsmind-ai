@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import sqlite3
+import zipfile
+from html import escape
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -34,6 +37,7 @@ def load_stored_analysis(
     db_path: str | Path,
     run_id: str,
     finding_columns: Sequence[str] = FINDING_COLUMNS,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     """Load one stored run and its actual findings without modifying the database."""
     invalid_columns = [
@@ -70,27 +74,82 @@ def load_stored_analysis(
                     + ", ".join(sorted(missing))
                 )
 
+            run_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(analysis_runs)")
+            }
+            if user_id is not None:
+                run_owner = (
+                    " AND user_id = ?" if "user_id" in run_columns else " AND 1 = 0"
+                )
+                run_params = (
+                    (run_id, user_id) if "user_id" in run_columns else (run_id,)
+                )
+            else:
+                run_owner = ""
+                run_params = (run_id,)
             run_row = connection.execute(
                 """SELECT run_id, project_name, timestamp, status
-                   FROM analysis_runs WHERE run_id = ?""",
-                (run_id,),
+                   FROM analysis_runs WHERE run_id = ?""" + run_owner,
+                run_params,
             ).fetchone()
             if run_row is None:
                 raise AnalysisDataError(f"Analysis run not found: {run_id}")
 
+            finding_columns_available = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(agent_findings)")
+            }
+            if user_id is not None:
+                finding_owner = (
+                    " AND user_id = ?"
+                    if "user_id" in finding_columns_available
+                    else " AND 1 = 0"
+                )
+                finding_params = (
+                    (run_id, user_id)
+                    if "user_id" in finding_columns_available
+                    else (run_id,)
+                )
+            else:
+                finding_owner = ""
+                finding_params = (run_id,)
             finding_rows = connection.execute(
                 """SELECT finding_id, run_id, agent_name, severity, file_path,
                           line_number, title, description, recommended_fix, timestamp
                     FROM agent_findings
-                    WHERE run_id = ? ORDER BY timestamp, finding_id""",
-                (run_id,),
+                    WHERE run_id = ?"""
+                + finding_owner
+                + " ORDER BY timestamp, finding_id",
+                finding_params,
             ).fetchall()
             architecture = None
             if "architecture_snapshots" in tables:
+                architecture_columns = {
+                    row["name"]
+                    for row in connection.execute(
+                        "PRAGMA table_info(architecture_snapshots)"
+                    )
+                }
+                if user_id is not None:
+                    architecture_owner = (
+                        " AND user_id = ?"
+                        if "user_id" in architecture_columns
+                        else " AND 1 = 0"
+                    )
+                    architecture_params = (
+                        (run_id, user_id)
+                        if "user_id" in architecture_columns
+                        else (run_id,)
+                    )
+                else:
+                    architecture_owner = ""
+                    architecture_params = (run_id,)
                 snapshot_row = connection.execute(
                     """SELECT graph_json, metrics_json
-                       FROM architecture_snapshots WHERE run_id = ?""",
-                    (run_id,),
+                       FROM architecture_snapshots
+                       WHERE run_id = ?""" + architecture_owner,
+                    architecture_params,
                 ).fetchone()
                 if snapshot_row is not None:
                     try:
@@ -104,10 +163,31 @@ def load_stored_analysis(
                         ) from exc
             artifacts: dict[str, Any] = {}
             if "analysis_artifacts" in tables:
+                artifact_columns = {
+                    row["name"]
+                    for row in connection.execute(
+                        "PRAGMA table_info(analysis_artifacts)"
+                    )
+                }
+                if user_id is not None:
+                    artifact_owner = (
+                        " AND user_id = ?"
+                        if "user_id" in artifact_columns
+                        else " AND 1 = 0"
+                    )
+                    artifact_params = (
+                        (run_id, user_id)
+                        if "user_id" in artifact_columns
+                        else (run_id,)
+                    )
+                else:
+                    artifact_owner = ""
+                    artifact_params = (run_id,)
                 artifact_rows = connection.execute(
                     """SELECT artifact_type, content_json, content_text
-                       FROM analysis_artifacts WHERE run_id = ?""",
-                    (run_id,),
+                       FROM analysis_artifacts
+                       WHERE run_id = ?""" + artifact_owner,
+                    artifact_params,
                 ).fetchall()
                 for artifact_row in artifact_rows:
                     try:
@@ -120,6 +200,101 @@ def load_stored_analysis(
                             f"Stored {artifact_row['artifact_type']} artifact for "
                             f"run {run_id} is malformed: {exc}"
                         ) from exc
+            if "language_intelligence_results" in tables:
+                available_columns = {
+                    row["name"]
+                    for row in connection.execute(
+                        "PRAGMA table_info(language_intelligence_results)"
+                    )
+                }
+                intelligence_columns = (
+                    "analysis_run_id",
+                    "repository_id",
+                    "detected_languages_json",
+                    "frameworks_json",
+                    "framework_details_json",
+                    "build_systems_json",
+                    "project_types_json",
+                    "package_managers_json",
+                    "test_frameworks_json",
+                    "parser_selection_json",
+                    "tool_availability_json",
+                    "missing_tools_json",
+                    "capability_matrix_json",
+                    "execution_plan_json",
+                    "diagnostics_json",
+                    "status",
+                )
+                selected_columns = [
+                    column
+                    for column in intelligence_columns
+                    if column in available_columns
+                ]
+                if {"analysis_run_id", "detected_languages_json"} <= set(
+                    selected_columns
+                ):
+                    placeholders = ", ".join(selected_columns)
+                    if user_id is not None:
+                        intelligence_owner = (
+                            " AND user_id = ?"
+                            if "user_id" in available_columns
+                            else " AND 1 = 0"
+                        )
+                        intelligence_params = (
+                            (run_id, user_id)
+                            if "user_id" in available_columns
+                            else (run_id,)
+                        )
+                    else:
+                        intelligence_owner = ""
+                        intelligence_params = (run_id,)
+                    intelligence_row = connection.execute(
+                        f"""SELECT {placeholders}
+                            FROM language_intelligence_results
+                            WHERE analysis_run_id = ?""" + intelligence_owner,
+                        intelligence_params,
+                    ).fetchone()
+                    if intelligence_row is not None:
+                        json_fields = {
+                            "detected_languages_json": "detected_languages",
+                            "frameworks_json": "detected_frameworks",
+                            "framework_details_json": "framework_details",
+                            "build_systems_json": "detected_build_systems",
+                            "project_types_json": "project_types",
+                            "package_managers_json": "package_managers",
+                            "test_frameworks_json": "test_frameworks",
+                            "parser_selection_json": "parser_selection",
+                            "tool_availability_json": "tool_availability",
+                            "missing_tools_json": "missing_tools",
+                            "capability_matrix_json": "capability_matrix",
+                            "execution_plan_json": "execution_plan",
+                            "diagnostics_json": "diagnostics",
+                        }
+                        intelligence: dict[str, Any] = {
+                            "analysis_run_id": run_id,
+                            "status": "COMPLETED",
+                        }
+                        try:
+                            for column in selected_columns:
+                                if column.endswith("_json"):
+                                    intelligence[json_fields[column]] = json.loads(
+                                        intelligence_row[column]
+                                    )
+                                elif column != "analysis_run_id":
+                                    intelligence[column] = intelligence_row[column]
+                        except (TypeError, json.JSONDecodeError) as exc:
+                            raise AnalysisDataError(
+                                f"Language intelligence for run {run_id} is malformed: {exc}"
+                            ) from exc
+                        integrations_artifact = artifacts.setdefault(
+                            "integrations", {"content": {}, "text": None}
+                        )
+                        integrations = integrations_artifact.get("content")
+                        if not isinstance(integrations, dict):
+                            raise AnalysisDataError(
+                                f"Stored integrations artifact for run {run_id} is malformed."
+                            )
+                        integrations["language_intelligence"] = intelligence
 
     except AnalysisDataError:
         raise
@@ -326,12 +501,90 @@ def generate_markdown_report(report: Mapping[str, Any]) -> str:
     else:
         lines.append("No preprocessing summary was recorded.")
 
+    language_intelligence = integrations.get("language_intelligence", {})
+    lines.extend(["", "## Language intelligence"])
+    if language_intelligence:
+        languages = language_intelligence.get("detected_languages", [])
+        if languages:
+            lines.append(
+                "- **Languages:** "
+                + ", ".join(
+                    f"{item.get('language')} ({item.get('file_count', 0)} files; "
+                    f"{item.get('classification', 'unclassified')})"
+                    for item in languages
+                )
+            )
+        frameworks = language_intelligence.get("detected_frameworks", [])
+        lines.append(
+            "- **Frameworks:** "
+            + (
+                ", ".join(item.get("name", "Unknown") for item in frameworks)
+                or "None detected"
+            )
+        )
+        lines.append(
+            "- **Build systems:** "
+            + (
+                ", ".join(language_intelligence.get("detected_build_systems", {}))
+                or "None detected"
+            )
+        )
+        lines.append(
+            "- **Project types:** "
+            + (
+                ", ".join(
+                    item.get("type", "Unknown")
+                    for item in language_intelligence.get("project_types", [])
+                )
+                or "Not classified"
+            )
+        )
+        capability_matrix = language_intelligence.get("capability_matrix", {})
+        if capability_matrix:
+            lines.append("- **Capabilities:**")
+            for language, capabilities in sorted(capability_matrix.items()):
+                summary = ", ".join(
+                    f"{name}: {detail.get('status', 'NOT TESTED')} "
+                    f"({detail.get('reason', 'No limitation detail recorded')})"
+                    for name, detail in sorted(capabilities.items())
+                )
+                lines.append(f"  - {language}: {summary}")
+        missing_tools = language_intelligence.get("missing_tools", {})
+        if missing_tools:
+            lines.append(
+                "- **Missing tools:** "
+                + "; ".join(
+                    f"{language}: {', '.join(names)}"
+                    for language, names in sorted(missing_tools.items())
+                )
+            )
+        diagnostics = language_intelligence.get("diagnostics", [])
+        lines.append(
+            f"- **Diagnostics:** {len(diagnostics)} recorded"
+            if diagnostics
+            else "- **Diagnostics:** None"
+        )
+    else:
+        lines.append("No language-intelligence results were recorded.")
+
     lines.extend(["", "## GitHub Actions"])
     pipeline = integrations.get("cicd", {})
     lines.append(f"- **Collection status:** {pipeline.get('status', 'Not recorded')}")
     lines.append(f"- **Repository:** {pipeline.get('repository') or 'Not configured'}")
+    if pipeline.get("branch"):
+        lines.append(f"- **Branch:** {pipeline['branch']}")
+    if pipeline.get("workflow_count") is not None:
+        lines.append(f"- **Workflow files discovered:** {pipeline['workflow_count']}")
+    if pipeline.get("reason"):
+        lines.append(f"- **Status reason:** {pipeline['reason']}")
     if pipeline.get("error"):
         lines.append(f"- **Collection error:** {pipeline['error']}")
+    workflows = pipeline.get("workflows", [])
+    for workflow in workflows:
+        lines.append(
+            f"- **Workflow:** {workflow.get('name') or 'Not recorded'} "
+            f"({workflow.get('path') or 'path not recorded'})"
+        )
     pipeline_logs = integrations.get("pipeline_log_sources", [])
     lines.append(f"- **Failed pipeline logs retrieved:** {len(pipeline_logs)}")
     for log_source in pipeline_logs:
@@ -371,8 +624,14 @@ def generate_markdown_report(report: Mapping[str, Any]) -> str:
             "No cross-agent same-file correlations were found; no root-cause candidate is asserted."
         )
 
-    contexts = integrations.get("documentation", {}).get("matches", [])
-    lines.extend(["", "## Retrieved documentation context"])
+    documentation = integrations.get("documentation", {})
+    contexts = documentation.get("matches", [])
+    lines.extend(["", "## Documentation retrieval"])
+    lines.append(f"- **Status:** {documentation.get('status', 'Not recorded')}")
+    lines.append(f"- **Chunks indexed:** {documentation.get('chunks_indexed', 0)}")
+    if documentation.get("error"):
+        lines.append(f"- **Error:** {documentation['error']}")
+    lines.extend(["", "### Retrieved documentation context"])
     if contexts:
         for match in contexts:
             lines.append(
@@ -472,3 +731,166 @@ def compare_analysis_runs(
         "resolved": resolved,
         "unchanged": unchanged,
     }
+
+
+def generate_findings_csv(report: Mapping[str, Any]) -> str:
+    """Generate a run-scoped CSV from report data persisted by the workflow."""
+    output = io.StringIO()
+    writer = __import__("csv").DictWriter(
+        output,
+        fieldnames=(
+            "finding_id",
+            "run_id",
+            "agent_name",
+            "severity",
+            "file_path",
+            "line_number",
+            "title",
+            "description",
+            "recommended_fix",
+            "timestamp",
+        ),
+    )
+    writer.writeheader()
+    for category in (
+        "code_review",
+        "security",
+        "architecture",
+        "log_analysis",
+        "cicd",
+        "other",
+    ):
+        for finding in report.get("findings", {}).get(category, []):
+            writer.writerow({key: finding.get(key, "") for key in writer.fieldnames})
+    return output.getvalue()
+
+
+def generate_findings_json(report: Mapping[str, Any]) -> str:
+    """Generate run-scoped findings JSON, separate from the full report JSON."""
+    findings = []
+    for category in (
+        "code_review",
+        "security",
+        "architecture",
+        "log_analysis",
+        "cicd",
+        "other",
+    ):
+        findings.extend(report.get("findings", {}).get(category, []))
+    return json.dumps(findings, indent=2, ensure_ascii=False, allow_nan=False)
+
+
+def generate_html_dashboard(report: Mapping[str, Any]) -> str:
+    """Generate a standalone HTML dashboard from persisted report values."""
+    run_id = report.get("analysis_run_id") or "Not recorded"
+    project = report.get("project_name") or "Not recorded"
+    timestamp = report.get("analysis_timestamp") or "Not recorded"
+    status = report.get("analysis_status") or "Not recorded"
+    distribution = report.get("severity_distribution", {})
+    severity_rows = "".join(
+        f"<tr><td>{severity.title()}</td><td>{int(distribution.get(severity, 0))}</td></tr>"
+        for severity in SEVERITIES
+    )
+    finding_rows = []
+    for category in (
+        "code_review",
+        "security",
+        "architecture",
+        "log_analysis",
+        "cicd",
+        "other",
+    ):
+        for finding in report.get("findings", {}).get(category, []):
+            finding_rows.append(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+                    escape(str(finding.get("severity") or "")),
+                    escape(str(finding.get("agent_name") or "")),
+                    escape(str(finding.get("file_path") or "")),
+                    escape(str(finding.get("line_number") or "")),
+                    escape(str(finding.get("title") or "")),
+                )
+            )
+    findings_table = (
+        "".join(finding_rows) or '<tr><td colspan="5">No findings recorded</td></tr>'
+    )
+    return f"""<!doctype html>
+<html><head><meta charset="utf-8"><title>{escape(str(project))} analysis dashboard</title>
+<style>body{{font-family:Arial,sans-serif;margin:32px;color:#222}}table{{border-collapse:collapse;width:100%;margin:12px 0}}th,td{{border:1px solid #ccc;padding:8px;text-align:left}}th{{background:#eee}}.grid{{display:grid;grid-template-columns:1fr 1fr;gap:24px}}</style>
+</head><body><h1>{escape(str(project))}</h1>
+<p><b>Run ID:</b> {escape(str(run_id))}<br><b>Timestamp:</b> {escape(str(timestamp))}<br><b>Status:</b> {escape(str(status))}</p>
+<div class="grid"><section><h2>Severity distribution</h2><table><thead><tr><th>Severity</th><th>Count</th></tr></thead><tbody>{severity_rows}</tbody></table></section>
+<section><h2>Summary</h2><p>Total findings: {int(report.get('total_findings', 0))}</p></section></div>
+<h2>Findings</h2><table><thead><tr><th>Severity</th><th>Agent</th><th>File</th><th>Line</th><th>Title</th></tr></thead><tbody>{findings_table}</tbody></table>
+</body></html>"""
+
+
+def generate_pdf_report(report: Mapping[str, Any]) -> bytes:
+    """Generate a compact portable PDF containing persisted report details."""
+    lines = [
+        f"Analysis Report: {report.get('project_name') or 'Not recorded'}",
+        f"Analysis run ID: {report.get('analysis_run_id') or 'Not recorded'}",
+        f"Analysis timestamp: {report.get('analysis_timestamp') or 'Not recorded'}",
+        f"Overall status: {report.get('analysis_status') or 'Not recorded'}",
+        f"Total findings: {report.get('total_findings', 0)}",
+        "",
+        "Severity distribution:",
+    ]
+    distribution = report.get("severity_distribution", {})
+    for severity in SEVERITIES:
+        lines.append(f"- {severity}: {int(distribution.get(severity, 0))}")
+    lines.extend(["", "Findings:"])
+    for category in (
+        "code_review",
+        "security",
+        "architecture",
+        "log_analysis",
+        "cicd",
+        "other",
+    ):
+        for finding in report.get("findings", {}).get(category, []):
+            lines.extend(
+                [
+                    f"- [{finding.get('severity') or 'Unspecified'}] {finding.get('title') or 'Untitled'}",
+                    f"  Agent: {finding.get('agent_name') or 'Not recorded'}",
+                    f"  File: {finding.get('file_path') or 'Not recorded'}",
+                    f"  Line: {finding.get('line_number') or 'Not recorded'}",
+                    f"  Recommended: {finding.get('recommended_fix') or 'Not provided'}",
+                ]
+            )
+    if report.get("total_findings", 0) == 0:
+        lines.append("No findings recorded for this run.")
+
+    content_lines = []
+    y = 760
+    for line in lines[:75]:
+        safe = str(line).replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        content_lines.append(f"BT /F1 10 Tf 50 {y} Td ({safe[:110]}) Tj ET")
+        y -= 14
+    stream = "\n".join(content_lines).encode("latin-1", "replace")
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length "
+        + str(len(stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + stream
+        + b"\nendstream",
+    ]
+    output = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for index, obj in enumerate(objects, 1):
+        offsets.append(len(output))
+        output.extend(f"{index} 0 obj\n".encode("ascii") + obj + b"\nendobj\n")
+    xref = len(output)
+    output.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    output.extend(b"0000000000 65535 f \n")
+    for offset in offsets[1:]:
+        output.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+    output.extend(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode(
+            "ascii"
+        )
+    )
+    return bytes(output)

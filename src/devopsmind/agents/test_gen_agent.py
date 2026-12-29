@@ -67,9 +67,13 @@ class TestGenerationAgent:
 
         return functions[:3]  # Limit to 3 functions per run to keep execution fast
 
-    def generate_and_execute_tests(self, target_path: str) -> list[Finding]:
+    def generate_and_execute_tests(
+        self, target_path: str, *, test_framework: str = "pytest"
+    ) -> list[Finding]:
+        if test_framework.casefold() != "pytest":
+            raise ValueError(f"Unsupported Python test framework: {test_framework}")
         print(
-            f"[{self.agent_name}] Inspecting functions for automated test generation..."
+            f"[{self.agent_name}] Inspecting functions for {test_framework} test generation..."
         )
         target_funcs = self.extract_target_functions(target_path)
         print(
@@ -90,11 +94,11 @@ class TestGenerationAgent:
             test_file_name: str | None = None
 
             print(
-                f"[{self.agent_name}] Generating PyTest cases for function '{func_name}'..."
+                f"[{self.agent_name}] Generating {test_framework} cases for function '{func_name}'..."
             )
 
             prompt = f"""You are an Expert QA and Test Automation Engineer.
-Write a complete, executable PyTest test file in Python for the following function.
+Write a complete, executable {test_framework} test file in Python for the following function.
 Return ONLY valid Python code block using ```python ... ``` without extra conversational text.
 
 Target Function Code:

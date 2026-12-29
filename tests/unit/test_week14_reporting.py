@@ -9,8 +9,12 @@ from src.devopsmind.analysis_reporting import (
     build_analysis_report,
     compare_analysis_runs,
     finding_fingerprint,
+    generate_findings_csv,
+    generate_findings_json,
+    generate_html_dashboard,
     generate_json_report,
     generate_markdown_report,
+    generate_pdf_report,
     load_stored_analysis,
 )
 from src.devopsmind.config import settings
@@ -325,3 +329,29 @@ def test_pipeline_persists_actual_architecture_snapshot_without_fake_health_scor
             "SELECT health_score FROM analysis_runs WHERE run_id = 'new-run'"
         ).fetchone()[0]
     assert health_score is None
+
+
+def test_pdf_html_csv_and_findings_json_use_run_scoped_report() -> None:
+    run = {"project_name": "run-project", "run_id": "run-42", "timestamp": "2026-12-11", "status": "COMPLETED"}
+    findings = [{
+        "finding_id": "finding-1", "run_id": "run-42", "agent_name": "CodeReviewAgent",
+        "severity": "HIGH", "file_path": "src/main.py", "line_number": 12,
+        "title": "Scoped finding", "description": "Actual finding", "recommended_fix": "Fix it",
+        "timestamp": "2026-12-11",
+    }]
+    report = build_analysis_report(run, findings)
+
+    pdf = generate_pdf_report(report)
+    assert pdf.startswith(b"%PDF-1.4")
+    assert b"run-42" in pdf
+
+    html = generate_html_dashboard(report)
+    assert "run-42" in html
+    assert "Scoped finding" in html
+
+    csv_text = generate_findings_csv(report)
+    assert "finding-1" in csv_text
+    assert "src/main.py" in csv_text
+
+    findings_json = json.loads(generate_findings_json(report))
+    assert findings_json[0]["run_id"] == "run-42"

@@ -1,7 +1,7 @@
 from pathlib import Path
 from urllib.parse import urlparse
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -15,8 +15,10 @@ class Settings(BaseSettings):
 
     # Ollama Settings
     OLLAMA_BASE_URL: str = "http://localhost:11434"
-    OLLAMA_MODEL: str = "llama3.2:latest"
+    OLLAMA_MODEL: str = "qwen2.5-coder:14b"
     OLLAMA_EMBEDDING_MODEL: str = "nomic-embed-text"
+    LOGIN_HEALTH_CACHE_TTL_SECONDS: int = Field(default=30, ge=5, le=300)
+    LOGIN_HEALTH_TIMEOUT_SECONDS: float = Field(default=1.5, ge=0.1, le=3.0)
     TEST_SANDBOX_IMAGE: str = ""
 
     @field_validator("OLLAMA_BASE_URL")

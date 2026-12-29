@@ -3,6 +3,9 @@ from pathlib import Path
 from typing import Any
 
 from src.devopsmind.ingestion.file_parser import scan_repository
+from src.devopsmind.languages.analyzers import ANALYZERS
+from src.devopsmind.languages.detector import detect_repository
+from src.devopsmind.languages.tool_registry import detect_tools
 
 SUPPORTED_EXTENSIONS = {
     ".py",
@@ -20,6 +23,18 @@ SUPPORTED_EXTENSIONS = {
     ".yml",
     ".toml",
     ".ini",
+    ".java",
+    ".cs",
+    ".go",
+    ".c",
+    ".h",
+    ".cpp",
+    ".cc",
+    ".cxx",
+    ".hpp",
+    ".hh",
+    ".hxx",
+    ".php",
 }
 
 
@@ -86,6 +101,7 @@ def parse_python_file(file_path: str) -> dict[str, Any]:
 
     return {
         "file_path": str(path),
+        "module_docstring": ast.get_docstring(tree),
         "imports": imports,
         "classes": classes,
         "functions": functions,
@@ -135,12 +151,70 @@ def preprocess_repository(
                 }
             )
 
+    language_profile = detect_repository(repository_path, max_files=max_files)
+    language_languages = [item.language for item in language_profile.languages]
+    language_analysis = []
+    for item in supported:
+        suffix = item["extension"]
+        analyzer_registration = {
+            ".py": "Python",
+            ".java": "Java",
+            ".js": "JavaScript",
+            ".jsx": "JavaScript",
+            ".mjs": "JavaScript",
+            ".ts": "TypeScript",
+            ".tsx": "TypeScript",
+            ".cs": "C#",
+            ".go": "Go",
+            ".c": "C",
+            ".h": "C",
+            ".cpp": "C++",
+            ".cc": "C++",
+            ".cxx": "C++",
+            ".hpp": "C++",
+            ".hh": "C++",
+            ".hxx": "C++",
+            ".php": "PHP",
+        }.get(suffix)
+        if analyzer_registration:
+            analyzed = ANALYZERS[analyzer_registration].analyze_file(item["full_path"])
+            language_analysis.append({
+                "language": analyzed.language,
+                "file_path": analyzed.file_path,
+                "functions": analyzed.functions,
+                "classes": analyzed.classes,
+                "interfaces": analyzed.interfaces,
+                "imports": analyzed.imports,
+                "dependencies": analyzed.dependencies,
+                "symbols": analyzed.symbols,
+                "relationships": analyzed.relationships,
+                "parse_errors": [
+                    {"file_path": error.file_path, "error": error.error}
+                    for error in analyzed.parse_errors
+                ],
+                "metadata": analyzed.metadata,
+            })
+
     return {
         "status": "completed",
         "file_count": len(inventory),
         "supported_file_count": len(supported),
         "python_file_count": sum(item["extension"] == ".py" for item in supported),
         "python_ast_error_count": sum("error" in item for item in python_ast),
+        "language_profile": {
+            "languages": [
+                {"language": item.language, "file_count": item.file_count, "confidence": item.confidence, "evidence": item.evidence}
+                for item in language_profile.languages
+            ],
+            "frameworks": language_profile.frameworks,
+            "build_systems": language_profile.build_systems,
+            "test_frameworks": language_profile.test_frameworks,
+            "package_managers": language_profile.package_managers,
+            "excluded_file_count": len(language_profile.excluded_files),
+            "no_recognized_source": language_profile.no_recognized_source,
+        },
+        "available_tools": detect_tools(language_languages),
+        "language_analysis": language_analysis,
         "inventory": supported,
         "python_ast": python_ast,
     }

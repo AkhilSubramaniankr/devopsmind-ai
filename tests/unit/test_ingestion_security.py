@@ -9,6 +9,9 @@ from src.devopsmind.ingestion.file_parser import extract_zip, scan_repository
 from src.devopsmind.ingestion.repository import (
     clone_github_repository,
     import_zip_bytes,
+    list_github_branches,
+    normalize_local_repository_path,
+    parse_github_repository,
     validate_local_repository,
 )
 
@@ -95,6 +98,33 @@ def test_validate_local_repository_requires_directory(tmp_path: Path) -> None:
         validate_local_repository(file_path)
 
 
+def test_normalize_local_repository_absolute_and_unicode(tmp_path: Path) -> None:
+    directory = tmp_path / "testing folder"
+    directory.mkdir()
+
+    assert normalize_local_repository_path(directory) == directory
+    assert normalize_local_repository_path(f"\u202a{directory}") == directory
+    assert normalize_local_repository_path(f'"{directory}"') == directory
+    assert normalize_local_repository_path(f"'{directory}'") == directory
+    assert normalize_local_repository_path(f"  {directory}  ") == directory
+
+
+def test_normalize_local_repository_relative_path(tmp_path: Path) -> None:
+    (tmp_path / "relative project").mkdir()
+    resolved = normalize_local_repository_path("relative project", base_dir=tmp_path)
+    assert resolved == tmp_path / "relative project"
+
+
+def test_validate_local_repository_clear_errors(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="does not exist"):
+        validate_local_repository(tmp_path / "missing", base_dir=tmp_path)
+
+    file_path = tmp_path / "not-a-directory"
+    file_path.write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="not a directory"):
+        validate_local_repository(file_path)
+
+
 def test_clone_github_repository_uses_gh_without_shell(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -103,7 +133,7 @@ def test_clone_github_repository_uses_gh_without_shell(
     def fake_run(
         command: list[str], **kwargs: object
     ) -> subprocess.CompletedProcess[str]:
-        Path(command[-1]).mkdir()
+        Path(command[4]).mkdir()
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(repository_module.subprocess, "run", fake_run)
@@ -111,6 +141,135 @@ def test_clone_github_repository_uses_gh_without_shell(
     destination = clone_github_repository("owner/project", tmp_path / "clones")
 
     assert destination.is_dir()
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("https://github.com/owner/project", "owner/project"),
+        ("https://github.com/owner/project.git", "owner/project"),
+        ("owner/project", "owner/project"),
+    ],
+)
+def test_parse_github_repository_accepts_urls_and_slugs(
+    value: str, expected: str
+) -> None:
+    assert parse_github_repository(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http://github.com/owner/project",
+        "https://github.com/owner/project/tree/main",
+        "https://github.com.evil.example/owner/project",
+        "https://user:password@github.com/owner/project",
+        "https://github.com/owner/project?token=not-a-token",
+        "owner/project; whoami",
+    ],
+)
+def test_parse_github_repository_rejects_unsafe_urls(value: str) -> None:
+    with pytest.raises(ValueError, match="GitHub|owner|invalid"):
+        parse_github_repository(value)
+
+
+def test_list_github_branches_uses_gh_api_without_shell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.devopsmind.ingestion.repository as repository_module
+
+    commands: list[list[str]] = []
+
+    def fake_run(
+        command: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        assert kwargs["timeout"] == 30
+        return subprocess.CompletedProcess(command, 0, "main\nfeature/ui-refresh\n", "")
+
+    monkeypatch.setattr(repository_module.subprocess, "run", fake_run)
+
+    assert list_github_branches("https://github.com/owner/project") == [
+        "main",
+        "feature/ui-refresh",
+    ]
+    assert commands == [
+        [
+            "gh",
+            "api",
+            "repos/owner/project/branches",
+            "--paginate",
+            "--jq",
+            ".[].name",
+        ]
+    ]
+
+
+def test_github_branch_lookup_redacts_cli_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.devopsmind.ingestion.repository as repository_module
+
+    secret = "ghp_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN"
+    monkeypatch.setattr(
+        repository_module.subprocess,
+        "run",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess(
+            [], 1, "", f"authentication token={secret}"
+        ),
+    )
+
+    with pytest.raises(RuntimeError) as error:
+        list_github_branches("owner/project")
+
+    assert secret not in str(error.value)
+    assert "[REDACTED]" in str(error.value)
+
+
+@pytest.mark.parametrize("branch", ["--upload-pack=x", "../main", "main/", "a..b"])
+def test_clone_github_repository_rejects_invalid_branch_before_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, branch: str
+) -> None:
+    import src.devopsmind.ingestion.repository as repository_module
+
+    monkeypatch.setattr(
+        repository_module.subprocess,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail("clone must not run"),
+    )
+    with pytest.raises(ValueError, match="branch"):
+        clone_github_repository("owner/project", tmp_path, branch=branch)
+
+
+def test_clone_github_repository_selects_branch_without_shell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.devopsmind.ingestion.repository as repository_module
+
+    commands: list[list[str]] = []
+
+    def fake_run(
+        command: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        Path(command[4]).mkdir()
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(repository_module.subprocess, "run", fake_run)
+
+    clone_github_repository(
+        "https://github.com/owner/project",
+        tmp_path,
+        branch="feature/ui-refresh",
+    )
+
+    assert commands[0][:4] == ["gh", "repo", "clone", "owner/project"]
+    assert commands[0][5:] == [
+        "--",
+        "--branch",
+        "feature/ui-refresh",
+        "--single-branch",
+    ]
 
 
 def test_clone_github_repository_rejects_untrusted_repository_argument(

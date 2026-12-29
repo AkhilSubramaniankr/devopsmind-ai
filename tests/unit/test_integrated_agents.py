@@ -75,7 +75,7 @@ def test_cicd_agent_uses_gh_metadata_and_reports_actual_failed_run(
     monkeypatch.setattr("src.devopsmind.agents.cicd_agent.subprocess.run", fake_run)
     result = CICDMonitoringAgent("analysis-1").analyze("owner/project")
 
-    assert result["status"] == "success"
+    assert result["status"] == "COMPLETED"
     assert result["runs"][0]["databaseId"] == 15
     assert result["runs"][0]["jobs"][0]["name"] == "pytest"
     assert result["failed_logs"][0]["content"] == "pytest failed\n"
@@ -92,9 +92,94 @@ def test_cicd_agent_marks_no_runs_and_rejects_command_injection(
         "src.devopsmind.agents.cicd_agent.subprocess.run",
         lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0, "[]", ""),
     )
-    assert CICDMonitoringAgent("run").analyze("owner/project")["status"] == "no_runs"
+    assert CICDMonitoringAgent("run").analyze("owner/project")["status"] == "NO DATA"
     with pytest.raises(ValueError, match="owner/repository"):
         CICDMonitoringAgent("run").analyze("owner/project && whoami")
+
+
+def _write_workflow(repository: Path) -> Path:
+    workflow_dir = repository / ".github" / "workflows"
+    workflow_dir.mkdir(parents=True)
+    (workflow_dir / "ci.yml").write_text(
+        "name: CI\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n",
+        encoding="utf-8",
+    )
+    return workflow_dir
+
+
+def test_cicd_discovers_workflows_and_filters_runs_by_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_workflow(tmp_path)
+    output = json.dumps(
+        [
+            {
+                "databaseId": 15,
+                "workflowName": "CI",
+                "displayTitle": "unit tests",
+                "status": "completed",
+                "conclusion": "success",
+                "event": "push",
+                "createdAt": "2026-01-01",
+                "updatedAt": "2026-01-02",
+                "url": "https://github.com/owner/project/actions/runs/15",
+            }
+        ]
+    )
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, output, "")
+
+    monkeypatch.setattr("src.devopsmind.agents.cicd_agent.subprocess.run", fake_run)
+    result = CICDMonitoringAgent("run").analyze(
+        "owner/project", repository_path=tmp_path, branch="feature/ci"
+    )
+
+    assert result["status"] == "COMPLETED"
+    assert result["workflow_count"] == 1
+    assert result["workflows"][0]["path"] == ".github/workflows/ci.yml"
+    assert result["runs"][0]["conclusion"] == "success"
+    assert commands[0][-2:] == ["--branch", "feature/ci"]
+
+
+def test_cicd_distinguishes_no_workflows_and_no_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = CICDMonitoringAgent("run")
+    without_workflows = agent.analyze("owner/project", repository_path=tmp_path)
+    assert without_workflows["status"] == "NOT CONFIGURED"
+    assert without_workflows["reason"] == "NO_WORKFLOWS"
+
+    _write_workflow(tmp_path)
+    monkeypatch.setattr(
+        "src.devopsmind.agents.cicd_agent.subprocess.run",
+        lambda command, **_kwargs: subprocess.CompletedProcess(
+            command, 0, "[]", ""
+        ),
+    )
+    no_runs = agent.analyze("owner/project", repository_path=tmp_path)
+    assert no_runs["status"] == "NO DATA"
+    assert no_runs["workflow_count"] == 1
+
+
+def test_cicd_reports_access_denied_without_exposing_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_workflow(tmp_path)
+    def denied(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            command, 1, "", "HTTP 403: Resource not accessible by integration"
+        )
+
+    monkeypatch.setattr("src.devopsmind.agents.cicd_agent.subprocess.run", denied)
+    result = CICDMonitoringAgent("run").analyze(
+        "owner/project", repository_path=tmp_path
+    )
+    assert result["status"] == "FAILED"
+    assert result["reason"] == "ACCESS_DENIED"
+    assert "403" in result["error"]
 
 
 def test_diagnosis_links_findings_only_with_shared_file_evidence() -> None:
@@ -161,7 +246,7 @@ def test_documentation_rag_indexes_local_docs_and_masks_secrets(
         project, "test instructions"
     )
 
-    assert result["status"] == "success"
+    assert result["status"] == "COMPLETED"
     assert result["chunks_indexed"] == 1
     assert "[REDACTED]" in result["matches"][0]["content"]
     with sqlite3.connect(database) as connection:
@@ -169,6 +254,180 @@ def test_documentation_rag_indexes_local_docs_and_masks_secrets(
             0
         ]
     assert "local-secret-value" not in content
+
+
+def test_documentation_rag_returns_no_data_and_deactivates_stale_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FakeEmbedder:
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            return [[1.0, float(len(text))] for text in texts]
+
+        def embed_query(self, text: str) -> list[float]:
+            return [1.0, float(len(text))]
+
+    database = tmp_path / "state.db"
+    data_dir = tmp_path / "data"
+    monkeypatch.setattr(settings, "DATA_DIR", data_dir)
+    monkeypatch.setattr(settings, "DB_PATH", database)
+    init_db()
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "README.md").write_text("Project usage documentation", encoding="utf-8")
+    agent = DocumentationRAGAgent(database, FakeEmbedder())
+    assert agent.index_and_retrieve(project, "usage")["status"] == "COMPLETED"
+
+    (project / "README.md").unlink()
+    result = agent.index_and_retrieve(project, "usage")
+    assert result["status"] == "NO DATA"
+    with sqlite3.connect(database) as connection:
+        active = connection.execute(
+            "SELECT count(*) FROM knowledge_chunks WHERE is_active = 1"
+        ).fetchone()[0]
+    assert active == 0
+
+
+def test_documentation_rag_embedding_failure_is_actionable_and_keeps_old_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class WorkingEmbedder:
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            return [[1.0, 1.0] for _ in texts]
+
+        def embed_query(self, _text: str) -> list[float]:
+            return [1.0, 1.0]
+
+    class FailingEmbedder:
+        def embed_documents(self, _texts: list[str]) -> list[list[float]]:
+            raise RuntimeError("local model unavailable")
+
+        def embed_query(self, _text: str) -> list[float]:
+            raise AssertionError("query embedding should not be attempted")
+
+    database = tmp_path / "state.db"
+    data_dir = tmp_path / "data"
+    monkeypatch.setattr(settings, "DATA_DIR", data_dir)
+    monkeypatch.setattr(settings, "DB_PATH", database)
+    init_db()
+    project = tmp_path / "project"
+    project.mkdir()
+    document = project / "README.md"
+    document.write_text("Old indexed setup instructions", encoding="utf-8")
+    assert DocumentationRAGAgent(database, WorkingEmbedder()).index_and_retrieve(
+        project, "setup"
+    )["status"] == "COMPLETED"
+    document.write_text("New setup instructions", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="ollama pull"):
+        DocumentationRAGAgent(database, FailingEmbedder()).index_and_retrieve(
+            project, "setup"
+        )
+    with sqlite3.connect(database) as connection:
+        active_content = connection.execute(
+            "SELECT content FROM knowledge_chunks WHERE is_active = 1"
+        ).fetchone()[0]
+    assert active_content == "Old indexed setup instructions"
+
+
+def test_documentation_rag_extracts_pdf_text_and_retrieves_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FakeEmbedder:
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            assert "PDF deployment documentation" in texts[0]
+            return [[1.0, 2.0] for _ in texts]
+
+        def embed_query(self, _text: str) -> list[float]:
+            return [1.0, 2.0]
+
+    database = tmp_path / "state.db"
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(settings, "DB_PATH", database)
+    init_db()
+    project = tmp_path / "project"
+    project.mkdir()
+    pdf_content = b"BT /F1 18 Tf 72 720 Td (PDF deployment documentation) Tj ET"
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        (
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+        ),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length "
+        + str(len(pdf_content)).encode()
+        + b" >>\nstream\n"
+        + pdf_content
+        + b"\nendstream",
+    ]
+    pdf_bytes = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for index, obj in enumerate(objects, start=1):
+        offsets.append(len(pdf_bytes))
+        pdf_bytes.extend(f"{index} 0 obj\n".encode() + obj + b"\nendobj\n")
+    xref_offset = len(pdf_bytes)
+    pdf_bytes.extend(f"xref\n0 {len(offsets)}\n".encode())
+    pdf_bytes.extend(b"0000000000 65535 f \n")
+    for offset in offsets[1:]:
+        pdf_bytes.extend(f"{offset:010d} 00000 n \n".encode())
+    pdf_bytes.extend(
+        f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\n"
+        f"startxref\n{xref_offset}\n%%EOF\n".encode()
+    )
+    (project / "operations.pdf").write_bytes(pdf_bytes)
+
+    result = DocumentationRAGAgent(database, FakeEmbedder()).index_and_retrieve(
+        project, "deployment"
+    )
+    assert result["status"] == "COMPLETED"
+    assert result["matches"][0]["source_path"] == "operations.pdf"
+    assert "PDF deployment documentation" in result["matches"][0]["content"]
+
+
+def test_documentation_failure_is_reported_and_persisted_by_graph(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FailingDocumentation:
+        def index_and_retrieve(self, _path: str, _query: str, **_kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError(
+                "Could not create document embeddings with local Ollama model "
+                "'nomic-embed-text'. Confirm Ollama is running."
+            )
+
+    database = tmp_path / "state.db"
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(settings, "DB_PATH", database)
+    init_db(database)
+    monkeypatch.setattr(
+        graph_module, "DocumentationRAGAgent", FailingDocumentation
+    )
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    state: graph_module.DevOpsState = {
+        "run_id": "rag-failure-run",
+        "target_path": str(repository),
+        "log_path": "",
+        "findings": [],
+        "graph_metadata": {},
+        "status": "RUNNING",
+    }
+
+    graph_module.run_documentation_node(state)
+    graph_module.run_report_node(state)
+    graph_module.persist_results_node(state)
+
+    assert state["status"] == "FAILED"
+    assert state["agent_status"]["documentation_rag"]["status"] == "FAILED"
+    assert "Confirm Ollama is running" in state["documentation"]["error"]
+    stored = load_stored_analysis(database, "rag-failure-run")
+    integrations = stored["artifacts"]["integrations"]["content"]
+    assert integrations["documentation"]["status"] == "FAILED"
+    assert integrations["agent_status"]["documentation_rag"]["status"] == "FAILED"
+    assert integrations["agent_status"]["sqlite_persistence"]["status"] == "COMPLETED"
+    assert stored["artifacts"]["report"]["content"]["analysis_status"] == "FAILED"
+    assert "Documentation retrieval" in stored["artifacts"]["report"]["text"]
+    assert "Confirm Ollama is running" in stored["artifacts"]["report"]["text"]
 
 
 def test_reports_mask_common_secret_formats() -> None:
@@ -300,8 +559,18 @@ def test_graph_integrates_agents_reports_and_persists_artifacts(
     class FakeCodeReview:
         def __init__(self, run_id: str) -> None:
             self.run_id = run_id
+            self.review_metadata = {
+                "analysis_source": "static",
+                "ai_status": "NOT_APPLICABLE",
+                "model": "test-model",
+                "files_reviewed": 0,
+                "invocations": 0,
+                "limitations": [],
+            }
 
-        def analyze(self, _path: str) -> list[Finding]:
+        def analyze(
+            self, _path: str, _language_context: Any = None
+        ) -> list[Finding]:
             return [
                 Finding(
                     id="code-1",
@@ -318,7 +587,9 @@ def test_graph_integrates_agents_reports_and_persists_artifacts(
         def __init__(self, run_id: str) -> None:
             self.run_id = run_id
 
-        def analyze(self, _path: str) -> list[Finding]:
+        def analyze(
+            self, _path: str, _language_context: Any = None
+        ) -> list[Finding]:
             return [
                 Finding(
                     id="security-1",
@@ -335,7 +606,12 @@ def test_graph_integrates_agents_reports_and_persists_artifacts(
         def __init__(self, run_id: str) -> None:
             self.run_id = run_id
 
-        def analyze(self, _path: str) -> tuple[list[Finding], dict[str, Any]]:
+        def analyze(
+            self,
+            _path: str,
+            _language_analysis: Any = None,
+            _language_context: Any = None,
+        ) -> tuple[list[Finding], dict[str, Any]]:
             return [], {
                 "node_count": 1,
                 "edge_count": 0,
@@ -351,22 +627,31 @@ def test_graph_integrates_agents_reports_and_persists_artifacts(
         def __init__(self, run_id: str) -> None:
             self.run_id = run_id
 
-        def analyze(self, _repository: str | None) -> dict[str, Any]:
-            return {"status": "skipped", "repository": None, "runs": [], "error": None}
+        def analyze(
+            self,
+            _repository: str | None,
+            **_kwargs: Any,
+        ) -> dict[str, Any]:
+            return {
+                "status": "NOT CONFIGURED",
+                "repository": None,
+                "runs": [],
+                "error": None,
+            }
 
     class FakeLog:
         def __init__(self, run_id: str) -> None:
             self.run_id = run_id
 
-        def analyze(self, _path: str) -> list[Finding]:
+        def analyze(self, _path: str, **_kwargs: Any) -> list[Finding]:
             return []
 
     class FakeDocumentation:
         def __init__(self) -> None:
             pass
 
-        def index_and_retrieve(self, _path: str, _query: str) -> dict[str, Any]:
-            return {"status": "no_documents", "chunks_indexed": 0, "matches": []}
+        def index_and_retrieve(self, _path: str, _query: str, **_kwargs: Any) -> dict[str, Any]:
+            return {"status": "NO DATA", "chunks_indexed": 0, "matches": []}
 
     monkeypatch.setattr(graph_module, "CodeReviewAgent", FakeCodeReview)
     monkeypatch.setattr(graph_module, "SecurityAgent", FakeSecurity)
@@ -381,7 +666,9 @@ def test_graph_integrates_agents_reports_and_persists_artifacts(
             "log_path": str(log),
             "findings": [],
             "graph_metadata": {},
-            "status": "INITIALIZED",
+            "status": "RUNNING",
+            "repository_url": "https://github.com/acme/project",
+            "repository_branch": "feature/ui-refresh",
         }
     result: dict[str, Any] = {}
     progress: list[str] = []
@@ -393,8 +680,13 @@ def test_graph_integrates_agents_reports_and_persists_artifacts(
             result.update(node_state)
 
     assert result["status"] == "COMPLETED"
+    assert result["agent_status"]["documentation_rag"]["status"] == "NO DATA"
+    assert result["agent_status"]["cicd"]["status"] == "NOT CONFIGURED"
+    assert result["agent_status"]["sqlite_persistence"]["status"] == "COMPLETED"
+    assert "duration_ms" in result["agent_status"]["code_review"]
     assert progress == [
         "preprocessing",
+        "language_planning",
         "code_review",
         "security",
         "architecture",
@@ -420,6 +712,24 @@ def test_graph_integrates_agents_reports_and_persists_artifacts(
     assert {"integrations", "report"} == set(artifacts)
     assert artifacts["report"]["analysis_status"] == "COMPLETED"
     stored = load_stored_analysis(database, "integration-test")
+    assert stored["artifacts"]["integrations"]["content"]["repository"] == {
+        "url": "https://github.com/acme/project",
+        "branch": "feature/ui-refresh",
+    }
     assert stored["artifacts"]["integrations"]["content"]["diagnosis"][
         "root_cause_candidates"
     ][0]["candidate_finding_id"] == "security-1"
+    stored_status = stored["artifacts"]["integrations"]["content"]["agent_status"]
+    stored_integrations = stored["artifacts"]["integrations"]["content"]
+    assert stored_integrations["analysis_target"] == {
+        "path": str(target.resolve()),
+        "display_name": "project",
+        "scope": "selected_repository",
+    }
+    assert stored_integrations["analysis_timestamp"]
+    assert stored_status["documentation_rag"]["status"] == "NO DATA"
+    assert stored_status["cicd"]["status"] == "NOT CONFIGURED"
+    assert stored_status["sqlite_persistence"]["status"] == "COMPLETED"
+    assert {
+        item["file_path"] for item in stored["findings"]
+    } == {"src/main.py"}

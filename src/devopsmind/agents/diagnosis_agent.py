@@ -19,6 +19,7 @@ class IssueDiagnosisAgent:
         findings: Sequence[Mapping[str, Any]],
         pipeline_runs: Sequence[Mapping[str, Any]] = (),
         knowledge_matches: Sequence[Mapping[str, Any]] = (),
+        language_context: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         by_path: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
         for finding in findings:
@@ -65,6 +66,17 @@ class IssueDiagnosisAgent:
 
         return {
             "status": "success",
+            "language_context": {
+                "languages": [
+                    item.get("language")
+                    for item in language_context.get("detected_languages", [])
+                ],
+                "frameworks": [
+                    item.get("name")
+                    for item in language_context.get("detected_frameworks", [])
+                ],
+                "project_types": language_context.get("project_types", []),
+            } if language_context is not None else {},
             "root_cause_candidates": candidates,
             "correlations": links,
             "pipeline_failure_count": sum(

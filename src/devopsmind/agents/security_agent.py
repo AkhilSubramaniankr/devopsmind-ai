@@ -2,7 +2,9 @@ import json
 import logging
 import re
 import subprocess
+import sys
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +14,8 @@ from ollama import ResponseError
 
 from src.devopsmind.config import settings
 from src.devopsmind.schemas.findings import Finding
+from src.devopsmind.languages.detector import detect_repository
+from src.devopsmind.languages.tool_registry import detect_tools
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +24,7 @@ def run_bandit_scanner(target_path: str) -> list[dict[str, Any]]:
     """Runs Bandit security scanner in JSON mode over the target path."""
     try:
         result = subprocess.run(
-            ["bandit", "-r", target_path, "-f", "json"],
+            [sys.executable, "-m", "bandit", "-r", target_path, "-f", "json"],
             capture_output=True,
             text=True,
             check=False,
@@ -28,6 +32,11 @@ def run_bandit_scanner(target_path: str) -> list[dict[str, Any]]:
         if result.stdout.strip():
             data = json.loads(result.stdout)
             return data.get("results", [])
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"Bandit scanner exited with code {result.returncode}: "
+                f"{result.stderr.strip()}"
+            )
         return []
     except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
         logger.exception("Bandit scanner execution error")
@@ -45,7 +54,8 @@ def scan_for_basic_secrets(target_path: str) -> list[dict[str, Any]]:
     if not path.exists():
         return findings
 
-    for py_file in path.glob("**/*.py"):
+    supported_suffixes = {".py", ".java", ".js", ".jsx", ".ts", ".tsx", ".cs", ".go", ".c", ".h", ".cpp", ".hpp", ".php"}
+    for py_file in (candidate for candidate in path.rglob("*") if candidate.suffix.lower() in supported_suffixes):
         if py_file.is_symlink() or not py_file.resolve().is_relative_to(path.resolve()):
             continue
         try:
@@ -69,7 +79,7 @@ def scan_for_basic_secrets(target_path: str) -> list[dict[str, Any]]:
         except OSError:
             logger.exception("Could not read Python source file %s", py_file)
             raise RuntimeError(
-                f"Could not read Python source file: {py_file}"
+                f"Could not read source file: {py_file}"
             ) from None
     return findings
 
@@ -82,9 +92,31 @@ class SecurityAgent:
             base_url=settings.OLLAMA_BASE_URL, model=settings.OLLAMA_MODEL
         )
 
-    def analyze(self, target_path: str) -> list[Finding]:
+    def analyze(
+        self, target_path: str, language_context: Mapping[str, Any] | None = None
+    ) -> list[Finding]:
         print(f"[{self.agent_name}] Running Bandit SAST scan on {target_path}...")
-        bandit_results = run_bandit_scanner(target_path)
+        if language_context is None:
+            profile = detect_repository(target_path)
+            language_entries = [
+                {"language": item.language, "file_count": item.file_count}
+                for item in profile.languages
+            ]
+            detected_languages = [item["language"] for item in language_entries]
+            tool_status = detect_tools(detected_languages)
+        else:
+            language_entries = language_context.get("detected_languages", [])
+            detected_languages = [item["language"] for item in language_entries]
+            tool_status = language_context.get("tool_availability", {})
+        has_python = any(
+            item["language"] == "Python" and item["file_count"] > 0
+            for item in language_entries
+        )
+        bandit_results = (
+            run_bandit_scanner(target_path)
+            if has_python and tool_status.get("Python", {}).get("bandit", False)
+            else []
+        )
         secret_results = scan_for_basic_secrets(target_path)
 
         print(
@@ -92,6 +124,17 @@ class SecurityAgent:
         )
 
         findings: list[Finding] = []
+
+        for language, tools in tool_status.items():
+            missing = sorted(tool for tool, available in tools.items() if not available)
+            if missing:
+                findings.append(Finding(
+                    id=str(uuid.uuid4()), run_id=self.run_id, agent_name=self.agent_name,
+                    severity="LOW", file_path="repository", line_number=None,
+                    title=f"[TOOLING] Missing {language} security tools",
+                    description="Unavailable security/quality tools: " + ", ".join(missing) + ". Security conclusions are limited to available evidence and secret fallback scanning.",
+                    recommended_fix="Install the applicable open-source security scanner for this repository language.",
+                ))
 
         # 1. Process Secret Detections
         for secret in secret_results:

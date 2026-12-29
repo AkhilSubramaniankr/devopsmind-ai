@@ -5,7 +5,10 @@ import re
 import subprocess
 import tempfile
 import uuid
+from pathlib import Path
 from typing import Any
+
+import yaml
 
 from src.devopsmind.schemas.findings import Finding
 from src.devopsmind.utils.redaction import redact_sensitive_text
@@ -35,39 +38,152 @@ class CICDMonitoringAgent:
         self.run_id = run_id
         self.gh_executable = gh_executable
 
-    def analyze(self, repository: str | None) -> dict[str, Any]:
+    @staticmethod
+    def discover_workflows(repository_path: str | Path) -> list[dict[str, str]]:
+        root = Path(repository_path).resolve(strict=True)
+        if not root.is_dir():
+            raise ValueError("Repository path must be a directory")
+        workflow_dir = root / ".github" / "workflows"
+        if not workflow_dir.exists():
+            return []
+        if workflow_dir.is_symlink() or not workflow_dir.resolve().is_relative_to(root):
+            raise ValueError("GitHub workflow directory must stay inside the repository")
+
+        workflows: list[dict[str, str]] = []
+        for path in sorted(workflow_dir.iterdir()):
+            if (
+                path.suffix.casefold() not in {".yml", ".yaml"}
+                or path.is_symlink()
+                or not path.is_file()
+            ):
+                continue
+            try:
+                data = yaml.safe_load(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, yaml.YAMLError) as exc:
+                raise ValueError(
+                    f"Could not read GitHub workflow {path.relative_to(root)}: {exc}"
+                ) from exc
+            if (
+                not isinstance(data, dict)
+                or not isinstance(data.get("jobs"), dict)
+                or not (data.get("on") is not None or data.get(True) is not None)
+            ):
+                raise ValueError(
+                    f"GitHub workflow {path.relative_to(root)} is missing valid 'on' or 'jobs' configuration"
+                )
+            workflows.append(
+                {
+                    "name": str(data.get("name") or path.stem),
+                    "path": path.relative_to(root).as_posix(),
+                }
+            )
+        return workflows
+
+    def analyze(
+        self,
+        repository: str | None,
+        repository_path: str | Path | None = None,
+        branch: str | None = None,
+    ) -> dict[str, Any]:
+        workflows: list[dict[str, str]] = []
+        if repository_path is not None:
+            workflows = self.discover_workflows(repository_path)
+            if not workflows:
+                return {
+                    "status": "NOT CONFIGURED",
+                    "reason": "NO_WORKFLOWS",
+                    "repository": repository,
+                    "branch": branch,
+                    "workflows": [],
+                    "workflow_count": 0,
+                    "runs": [],
+                    "failed_logs": [],
+                    "findings": [],
+                    "error": None,
+                }
         if not repository:
-            return {"status": "skipped", "repository": None, "runs": [], "error": None}
+            return {
+                "status": "NOT CONFIGURED",
+                "reason": "REPOSITORY_NOT_CONFIGURED",
+                "repository": None,
+                "branch": branch,
+                "workflows": workflows,
+                "workflow_count": len(workflows),
+                "runs": [],
+                "failed_logs": [],
+                "findings": [],
+                "error": None,
+            }
         if not _REPOSITORY_PATTERN.fullmatch(repository):
             raise ValueError("GitHub repository must use the owner/repository format")
 
-        result = subprocess.run(
-            [
-                self.gh_executable,
-                "run",
-                "list",
-                "--repo",
-                repository,
-                "--limit",
-                "20",
-                "--json",
-                ",".join(_RUN_FIELDS),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
+        command = [
+            self.gh_executable,
+            "run",
+            "list",
+            "--repo",
+            repository,
+            "--limit",
+            "20",
+            "--json",
+            ",".join(_RUN_FIELDS),
+        ]
+        if branch and branch != "Repository default":
+            if not re.fullmatch(r"[A-Za-z0-9._/-]+", branch) or ".." in branch:
+                raise ValueError("GitHub Actions branch name is invalid")
+            command.extend(["--branch", branch])
+        try:
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return self._failure(
+                repository, branch, workflows, "MONITORING_ERROR", str(exc)
+            )
         if result.returncode:
-            message = result.stderr.strip() or "GitHub CLI returned a non-zero status"
-            raise RuntimeError(f"Could not retrieve GitHub Actions runs: {message}")
+            message = redact_sensitive_text(
+                result.stderr.strip() or "GitHub CLI returned a non-zero status"
+            )
+            reason = (
+                "ACCESS_DENIED"
+                if any(
+                    marker in message.casefold()
+                    for marker in (
+                        "http 401",
+                        "http 403",
+                        "http 404",
+                        "resource not accessible",
+                        "not authorized",
+                        "authentication",
+                        "must authenticate",
+                    )
+                )
+                else "MONITORING_ERROR"
+            )
+            return self._failure(repository, branch, workflows, reason, message)
 
         try:
             raw_runs = json.loads(result.stdout)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError("GitHub CLI returned malformed run data") from exc
+        except json.JSONDecodeError:
+            return self._failure(
+                repository,
+                branch,
+                workflows,
+                "MONITORING_ERROR",
+                "GitHub CLI returned malformed run data",
+            )
         if not isinstance(raw_runs, list):
-            raise TypeError("GitHub CLI returned an unexpected run data shape")
+            return self._failure(
+                repository,
+                branch,
+                workflows,
+                "MONITORING_ERROR",
+                "GitHub CLI returned an unexpected run data shape",
+            )
 
         runs: list[dict[str, Any]] = []
         findings: list[Finding] = []
@@ -231,16 +347,45 @@ class CICDMonitoringAgent:
                         recommended_fix=(
                             "Inspect the failed workflow job and its logs in GitHub Actions."
                         ),
+                        category="external_ci",
+                        source_scope="external_ci",
                     )
                 )
 
         return {
-            "status": (
-                "partial" if collection_errors else "success" if runs else "no_runs"
-            ),
+            "status": "FAILED" if collection_errors else "COMPLETED" if runs else "NO DATA",
+            "reason": "MONITORING_ERROR" if collection_errors else None,
             "repository": repository,
+            "branch": branch,
+            "workflows": workflows,
+            "workflow_count": len(workflows) if repository_path is not None else None,
             "runs": runs,
             "failed_logs": failed_logs,
             "findings": findings,
-            "error": ("; ".join(collection_errors) if collection_errors else None),
+            "error": (
+                redact_sensitive_text("; ".join(collection_errors))
+                if collection_errors
+                else None
+            ),
+        }
+
+    @staticmethod
+    def _failure(
+        repository: str,
+        branch: str | None,
+        workflows: list[dict[str, str]],
+        reason: str,
+        error: str,
+    ) -> dict[str, Any]:
+        return {
+            "status": "FAILED",
+            "reason": reason,
+            "repository": repository,
+            "branch": branch,
+            "workflows": workflows,
+            "workflow_count": len(workflows),
+            "runs": [],
+            "failed_logs": [],
+            "findings": [],
+            "error": redact_sensitive_text(error),
         }

@@ -8,8 +8,9 @@ persists analysis history for review and comparison.
 > **Scope note:** This repository implements a useful integrated analysis
 > workflow, but it does not implement every capability in the original proposal.
 > In particular, root-cause results are correlations rather than proven causes,
-> Python is the only language receiving AST/import-graph analysis, and test
-> execution requires a configured Docker sandbox. See
+> Python receives full AST analysis, while Java, JavaScript, TypeScript, C#, Go,
+> C, C++, and PHP receive centralized detection and partial structural extraction,
+> and test execution requires a configured Docker sandbox. See
 > [Current capabilities and limits](#current-capabilities-and-limits).
 
 ## Contents
@@ -54,7 +55,7 @@ Install Ollama from <https://ollama.com/download>, start its local service, and
 download the defaults used in [.env.example](.env.example):
 
 ```powershell
-ollama pull llama3.2:latest
+ollama pull qwen2.5-coder:14b
 ollama pull nomic-embed-text
 ```
 
@@ -63,16 +64,82 @@ content. The embedding model is used by local documentation retrieval. Model
 names can be changed in `.env` if the corresponding models are available to
 Ollama.
 
-### Start the dashboard
+### Initialize authentication
+
+Initialize the database and create the first local Administrator. No default
+password is hardcoded:
 
 ```powershell
-.\.venv\Scripts\python.exe -m streamlit run src\devopsmind\ui\app.py
+.\.venv\Scripts\python.exe -c "from src.devopsmind.database.sqlite import init_db; init_db()"
+.\.venv\Scripts\python.exe scripts\bootstrap_admin.py
 ```
 
-Open the local URL printed by Streamlit (normally
-<http://localhost:8501>). The dashboard reads the database in read-only mode;
-it shows a warning if the configured database has not yet been created. Start
-an analysis to initialize the database and store its results.
+The login page provides the same secure first-Administrator bootstrap when no
+accounts exist. See [AUTHENTICATION.md](AUTHENTICATION.md),
+[USER_ISOLATION.md](USER_ISOLATION.md), and
+[DATABASE_MIGRATION.md](DATABASE_MIGRATION.md).
+
+### Start the dashboard
+
+Open PowerShell in the repository root (`C:\Users\test\Desktop\devopsmind-ai`
+in the normal development environment), then run:
+
+```powershell
+# Start the local Ollama service, if it is not already running
+ollama serve
+```
+
+Keep that terminal open. In a second PowerShell terminal at the repository root,
+start the dashboard:
+
+```powershell
+cd C:\Users\test\Desktop\devopsmind-ai
+.\.venv\Scripts\python.exe -m streamlit run src\devopsmind\ui\app.py --server.address 127.0.0.1 --server.port 8501
+```
+
+Open <http://127.0.0.1:8501> in a browser. If port `8501` is already in use,
+choose another free port, such as `8503`:
+
+```powershell
+.\.venv\Scripts\python.exe -m streamlit run src\devopsmind\ui\app.py --server.address 127.0.0.1 --server.port 8503
+```
+
+Then open <http://127.0.0.1:8503>. Press `Ctrl+C` in the Streamlit terminal to
+stop the dashboard. The application reads existing database records in read-only
+mode and creates or updates SQLite records only when an analysis is run. Start
+an analysis from **New Analysis** to initialize the database and persist results.
+
+#### Run Ollama and Streamlit in separate terminals
+
+The two application services are intentionally separate:
+
+```text
+Terminal 1: ollama serve
+Terminal 2: .\.venv\Scripts\python.exe -m streamlit run src\devopsmind\ui\app.py --server.address 127.0.0.1 --server.port 8501
+```
+
+Verify both services before using the dashboard:
+
+```powershell
+ollama list
+curl.exe --silent --show-error http://127.0.0.1:11434/api/tags
+curl.exe --silent --show-error http://127.0.0.1:8501/_stcore/health
+```
+
+The Ollama and Streamlit health checks should return model JSON and `ok`,
+respectively.
+
+### Streamlit-only application
+
+Streamlit is the only application interface. It invokes the Python core and LangGraph workflow directly; no separate backend server or frontend build is required.
+
+Start the application with:
+
+```powershell
+.\.venv\Scripts\python.exe -m streamlit run src\devopsmind\ui\app.py --server.address 127.0.0.1 --server.port 8501
+```
+
+Open <http://127.0.0.1:8501>. React + FastAPI is not part of this architecture; React + FastAPI may be considered as a future migration, but it is not used or maintained for the current application.
 
 ## Configuration
 
@@ -83,7 +150,7 @@ environment variables.
 | Variable | Default | Purpose |
 |---|---|---|
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Local Ollama endpoint. Only loopback hosts are accepted. |
-| `OLLAMA_MODEL` | `llama3.2:latest` | Local chat model for optional agent assistance. |
+| `OLLAMA_MODEL` | `qwen2.5-coder:14b` | Local chat model for optional agent assistance. |
 | `OLLAMA_EMBEDDING_MODEL` | `nomic-embed-text` | Local embedding model for documentation retrieval. |
 | `TEST_SANDBOX_IMAGE` | Empty | Trusted, already-built Docker image required before the UI can enable generated-test execution. |
 
@@ -98,7 +165,8 @@ Ollama service according to your environment's requirements.
 
 ### Optional GitHub integration
 
-Install the GitHub CLI and authenticate it interactively:
+Install the GitHub CLI and authenticate it interactively when private
+repositories or authenticated GitHub API access are needed:
 
 ```powershell
 gh auth login
@@ -106,10 +174,11 @@ gh auth status
 ```
 
 Grant only the repository and Actions read permissions needed for your use.
-Enter a repository in `owner/repository` form in the dashboard. The application
-uses `gh` argument arrays rather than a shell command string; credentials are
-managed by `gh` and are not written to the DevOpsMind SQLite database. GitHub
-Actions monitoring is read-only: it does not start, cancel, or modify workflows.
+Paste the repository URL in the dashboard and use **Load repository branches**
+to fetch available branches. The application uses `gh` argument arrays rather
+than a shell command string; credentials are managed by `gh` and are not
+written to the DevOpsMind SQLite database. GitHub Actions monitoring is
+read-only: it does not start, cancel, or modify workflows.
 
 ### Optional Docker sandbox
 
@@ -133,20 +202,26 @@ patched, and only use an image you trust. See [Generated-test safety](#generated
 
 ## Using the dashboard
 
-The application has seven tabs:
+The sidebar provides eight pages:
 
 1. **Overview** — latest run status, stored findings, severity counts, and any
    valid legacy health score recorded in SQLite. New analysis runs do not
    fabricate a health score.
-2. **Findings Explorer** — filter stored findings by run, severity, and agent;
-   expand an item to read its details and recommended fix.
+2. **Findings Explorer** — search and filter the complete findings for a run by
+   title, description, file path, source agent, severity, category, language,
+   and analysis source. Code review findings include source excerpts,
+   explanations, recommendations, corrected snippets, and patch previews.
+   Proposed patches can be downloaded or explicitly applied after confirmation;
+   they are never applied automatically. Export all or filtered findings as
+   CSV, JSON, or Markdown.
 3. **Analysis History** — browse prior runs and download run/finding CSV files.
-4. **New Analysis** — choose a local directory, GitHub repository, or ZIP file;
-   optionally provide a log file, GitHub repository for Actions monitoring, and
+4. **New Analysis** — choose a local directory, GitHub repository URL, or ZIP
+   file; optionally load/select a GitHub branch, provide a log file, and choose
    whether sandboxed generated tests should be enabled.
-5. **Architecture** — inspect the directed Python import graph, dependency
-   counts, highly connected modules, cycles, and AST parsing issues. Select a
-   module to view its source, imports, dependencies, and dependents.
+5. **Architecture** — switch between the existing directed Python import graph
+   and a UML component diagram of the DevOpsMind AI workflow. The UML view
+   derives workflow nodes and control-flow edges from the compiled LangGraph
+   and supports pan, zoom, fit/reset, component inspection, and SVG export.
 6. **Reports & Comparison** — download stored run data as Markdown or JSON and
    compare two runs, including severity counts and new, resolved, or unchanged
    findings.
@@ -154,24 +229,32 @@ The application has seven tabs:
    failed workflow log excerpt counts, generated-test outcomes, agent status,
    documentation matches, and same-file finding correlations. It also provides
    a local documentation retrieval input.
+8. **Agent center** — compare component execution states and durations, inspect
+   the run timeline, errors, inputs, outputs, findings, and suggested recovery
+   actions.
 
 ### Input and import behavior
 
 - **Local folder:** enter a path to an existing directory. Scanning respects
   `.gitignore` and built-in exclusions such as `.git`, virtual environments,
   caches, and `node_modules`. Symlinked files and directories are not followed.
-- **GitHub repository:** enter `owner/repository`. The repository is cloned
-  through the authenticated GitHub CLI into `data/imported_projects`; existing
-  destinations are not overwritten.
+- **GitHub repository:** enter `https://github.com/owner/repository` (or the
+  compatible `owner/repository` shorthand). The optional branch list is
+  retrieved through `gh`; if branch listing is unavailable, enter a branch
+  manually or use the repository default. The repository is cloned through the
+  GitHub CLI into a unique directory under `data/imported_projects`; previous
+  imported clones are not overwritten.
 - **ZIP archive:** upload a project ZIP. It is extracted under
   `data/imported_projects` using a content-addressed directory after validating
   paths, symlink entries, entry count, and expanded size.
 - **Log file:** optionally provide a path to a local log file. It must identify
   an existing file.
 
-Analysis errors are reported in the run's per-agent status and can result in a
-`PARTIAL` run. A skipped optional agent is not represented as a successful
-analysis.
+Every agent and supporting stage records a canonical execution status:
+`COMPLETED`, `RUNNING`, `FAILED`, `NO DATA`, `NOT CONFIGURED`, or `SKIPPED`.
+Failures are retained in the report and SQLite integration artifact. A run is
+`FAILED` if a required analysis component fails; no-data and unconfigured
+integrations do not count as successful findings or as failures.
 
 ## Analysis workflow
 
@@ -207,20 +290,20 @@ represented as verified when the relevant agent was skipped or failed.
 
 | Agent or component | What it does | Important boundary |
 |---|---|---|
-| Code review | Runs Ruff against the selected project and converts actual tool output into structured findings. | Local-model explanations, when available, are additional context; Ruff output is the evidence. |
+| Code review | Retains Ruff diagnostics for Python and asks the configured local Ollama chat model for structured recommendations and distinct source-grounded insights. Findings include evidence, line references, explanations, assumptions, and corrected snippets when returned. | AI review checks model availability first and degrades to clearly labeled deterministic results. The Language Intelligence Layer reports parser coverage; Java has optional structural parsing and most other non-Python parsers are partial/regex-based. Patch application requires explicit confirmation, repository ownership and unchanged-source checks, and creates a backup. |
 | Security analysis | Runs Bandit and local secret-pattern checks. | Not a dependency vulnerability database, malware scanner, or complete security audit. |
 | Architecture analysis | Parses Python modules, resolves in-project imports, builds a NetworkX directed graph, and reports cycles and dependency metrics. | Other supported file types are inventoried, not AST-analyzed; unresolved/dynamic imports may not appear in the graph. |
 | Test generation | Optionally asks the local model to generate tests using extracted source context. | Disabled by default; generation does not establish that tests are valid or comprehensive. |
 | Test execution | Runs generated test artifacts in the configured Docker image when explicitly enabled. | No host execution fallback is permitted. Docker must be configured and available. |
-| CI/CD monitoring | Reads recent GitHub Actions runs, jobs, and steps with `gh`; may collect bounded failed-run log excerpts. | Read-only and optional; no run data is fabricated when none are available. |
+| CI/CD monitoring | Discovers valid `.github/workflows/*.yml` and `.yaml` files, then reads branch-filtered GitHub Actions runs, jobs, and steps with `gh`; may collect bounded failed-run log excerpts. | Read-only. No workflows are `NOT CONFIGURED`; configured workflows with no returned runs are `NO DATA`; access and monitoring errors are retained. |
 | Log analysis | Analyzes an optional local log and available failed workflow excerpts. | Model interpretation is analysis output, not proof of root cause. |
-| Documentation RAG | Chunks local documentation/configuration text, redacts common secret patterns, embeds with local Ollama, stores vectors in SQLite, and returns ranked passages. | Retrieval similarity is not a calibrated relevance score or a generated answer. |
+| Documentation RAG | Discovers Markdown, reStructuredText, text, YAML, TOML, INI, and PDF files; redacts common secret patterns, chunks and embeds with local Ollama, stores vectors in SQLite, and returns ranked passages. | Ollama must be running with the configured embedding model available. Embedding failures are reported; the previous active index is preserved. Retrieval similarity is not a calibrated relevance score or a generated answer. |
 | Issue diagnosis | Correlates findings from a shared file and labels a highest-severity item as a candidate cause. | Same-file correlation is not causal proof. |
 | Report generation | Builds reports from persisted run/finding/architecture/integration data. | Missing historical artifacts remain missing; the report does not reconstruct unrecorded past data. |
 
 The inventory supports Python, JavaScript/TypeScript, Java, SQL, Markdown,
-YAML, TOML, INI, reStructuredText, and plain text. Python is the only language
-currently receiving AST and import-graph analysis.
+YAML, TOML, INI, reStructuredText, plain text, and PDF documentation. Python
+is the only language currently receiving AST and import-graph analysis.
 
 ## Data storage and privacy
 
@@ -351,6 +434,8 @@ it is not presented as a reconstruction of a historical graph.
   infrastructure limitation; tests do not execute generated code.
 - GitHub Actions monitoring requires authenticated `gh` access. Availability
   and visible workflow data depend on repository permissions and run history.
+- UML diagram PNG export is shown only when Plotly's optional Kaleido image
+  exporter is installed; SVG export does not require an additional package.
 - Root-cause candidates are based on shared-file correlation, not causal
   analysis.
 - AST and dependency-graph analysis currently covers Python only.
